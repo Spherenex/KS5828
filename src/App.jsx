@@ -25,11 +25,11 @@ import {
  *    the basket from that customer's dashboard.
  *
  * Firmware: on every tag, write Mode ("ADD" or "DELETE") and the tag number
- * to RFID (1-4). Wait until the dashboard sets RFID back to 0 before writing
- * the next tag. The dashboard adds the number to `items` ("1,2,3") in ADD
- * mode, removes it in DELETE mode, writes the rupee amount to `Total`, and
- * the scanned product name to `item`. The ESP32 only reads items, item and
- * Total (for the OLED); it must not write them.
+ * to RFID (1-4). The dashboard adds or removes one unit, rebuilds `items`
+ * ("3,3,4") and `Total` (rupees), writes the product name to `item`, and sets
+ * RFID back to 0. Reads of the same card within 4 s are treated as the card
+ * still lying on the reader and ignored: lift it and place it again to add
+ * one more. The ESP32 should only read items, item and Total (for the OLED).
  */
 
 const config = {
@@ -187,7 +187,7 @@ function CustomerView({ basket, uid, connected, busy, start, release, checkout }
   return <>
     <div className="shopping-grid">
       <section className="card">
-        <div className="spread"><h2>Live basket</h2><span className="pill">{rows.length} {rows.length === 1 ? 'item' : 'items'}</span></div>
+        <div className="spread"><h2>Live basket</h2><span className="pill">{units} {units === 1 ? 'item' : 'items'}</span></div>
         {!owned && <div className="empty">
           <h3>{basket.Owner ? 'Basket in use' : 'Connect the basket'}</h3>
           <p>{basket.Owner ? 'The current customer must finish checkout or release the basket.' : 'Connect before scanning. Use the physical ADD or DELETE button to choose a mode.'}</p>
@@ -203,7 +203,7 @@ function CustomerView({ basket, uid, connected, busy, start, release, checkout }
           {!rows.length && <div className="empty">Your basket is empty.</div>}
           {rows.map((row) => <div className="cart-line" key={row.id}>
             <ProductImage product={row} id={row.id} />
-            <div><strong>{row.name}</strong><small>RFID {row.id}</small></div>
+            <div><strong>{row.name}</strong><small>{inr(row.price)} × {row.quantity} · RFID {row.id}</small></div>
             <strong>{inr(row.subtotal)}</strong>
           </div>)}
           {!units && <button className="quiet" disabled={busy || !connected} onClick={release}>Release basket</button>}
@@ -211,7 +211,7 @@ function CustomerView({ basket, uid, connected, busy, start, release, checkout }
       </section>
       <aside className="card totals">
         <h2>Order summary</h2>
-        <div className="spread"><span>Items</span><strong>{rows.length}</strong></div>
+        <div className="spread"><span>Items</span><strong>{units}</strong></div>
         <div className="spread total"><span>Total payable</span><strong>{inr(total)}</strong></div>
         {!payment ? <button disabled={!units || busy || !connected} onClick={() => setPayment(true)}>Review checkout</button>
           : <div className="payment">
@@ -250,6 +250,8 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
   const syncAttempt = useRef(null)
+  // Stock alerts the user clicked Ignore on. Kept in memory only, so they show again after a refresh.
+  const [ignored, setIgnored] = useState(() => new Set())
   const admin = user?.email?.toLowerCase() === ADMIN
   const uid = user?.uid
   const report = (message, error = false) => setNotice({ message, error })
@@ -406,9 +408,25 @@ export default function App() {
   const revenue = (records) => records.reduce((sum, order) => sum + toPaise(order.total), 0) / 100
   const sold = (id) => todayOrders.reduce((sum, order) => sum + (order.lines?.[id]?.quantity ?? 0), 0)
   const catalog = basket?.Catalog ?? {}
+  const myCart = uid && !admin && basket && basket.Owner === uid ? cartOf(basket.Cart) : {}
+  const stockAlerts = user && basket ? IDS.filter((id) => catalog[id]).flatMap((id) => {
+    const product = catalog[id]
+    if (product.stock <= 0) return [{ key: `${id}:out`, text: `${product.name} is out of stock.` }]
+    if (myCart[id] >= product.stock) return [{ key: `${id}:${product.stock}`, text: `${product.name}: stock finished. All ${product.stock} are in your basket.` }]
+    return []
+  }) : []
+  const alerts = stockAlerts.filter((alert) => !ignored.has(alert.key))
 
   return <div className="ks5828">
     <style>{styles}</style>
+    {alerts.length > 0 && <div className="modal-backdrop">
+      <div className="card modal" role="alertdialog" aria-modal="true" aria-labelledby="stock-title">
+        <h2 id="stock-title">Out of stock</h2>
+        <ul>{alerts.map((alert) => <li key={alert.key}>{alert.text}</li>)}</ul>
+        {admin && <p className="muted">Increase the stock in Products &amp; stock to sell it again.</p>}
+        <button autoFocus onClick={() => setIgnored(new Set([...ignored, ...alerts.map((alert) => alert.key)]))}>Ignore</button>
+      </div>
+    </div>}
     <header className="mast">
       <div className="brand"><span className="brand-icon" aria-hidden="true">▦</span><strong>Smart Basket</strong></div>
       {user && <div className="top-actions"><span className="connection"><i className={connected ? 'online' : ''} />{connected ? 'Firebase online' : 'Firebase offline'}</span>
@@ -510,6 +528,10 @@ const styles = `
   .ks5828 .receipt summary strong{float:right}
   .ks5828 .receipt-id{overflow-wrap:anywhere}
   .ks5828 .receipt-line{padding:4px 0}
+  .ks5828 .modal-backdrop{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:rgba(10,30,24,.5)}
+  .ks5828 .modal{width:min(420px,100%);display:grid;gap:10px;border-color:#e9b69c;box-shadow:0 18px 50px rgba(0,0,0,.25)}
+  .ks5828 .modal h2{color:#782e12;margin:0}
+  .ks5828 .modal ul{margin:0;padding-left:20px}
   @media(max-width:850px){.ks5828 .inventory,.ks5828 .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
   @media(max-width:620px){.ks5828 .shopping-grid{grid-template-columns:1fr}.ks5828 .catalog,.ks5828 .recommend{grid-template-columns:repeat(2,minmax(0,1fr))}.ks5828 .card{padding:14px}}
   @media(max-width:370px){.ks5828 .inventory{grid-template-columns:1fr}}
